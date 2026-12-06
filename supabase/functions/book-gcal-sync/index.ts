@@ -82,13 +82,20 @@ async function sync() {
 
   const since = Date.now() - 400 * 864e5, until = Date.now() + 400 * 864e5;
   const keep = events.filter((e) => !e.allDay && e.start.getTime() >= since && e.start.getTime() <= until);
-  const { data: existing } = await admin.from("book_appointments").select("id,external_id,starts_at,ends_at,status,data").eq("book_id", bookId).eq("source", "google").limit(10000);
+  // read every imported appointment, 1000 at a time (the database never returns more than 1000 rows per request)
+  const existing: any[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await admin.from("book_appointments").select("id,external_id,starts_at,ends_at,status,data").eq("book_id", bookId).eq("source", "google").order("id").range(from, from + 999);
+    if (error) return { ok: false, error: error.message };
+    existing.push(...(data || [])); if (!data || data.length < 1000) break;
+  }
   const byExt = new Map((existing || []).map((a: any) => [a.external_id, a]));
   const now = Date.now(); let added = 0, updated = 0, cancelled = 0;
   const seen = new Set<string>(); const inserts: any[] = [];
 
   for (const e of keep) {
     const ext = e.recurrenceId ? `${e.uid}#${e.recurrenceId}` : e.uid;
+    if (seen.has(ext)) continue; // same event listed twice in the feed
     seen.add(ext);
     const status = e.status === "CANCELLED" ? "cancelled" : e.end.getTime() < now ? "done" : "booked";
     const gcal = { summary: e.summary, description: e.description.slice(0, 2000), location: e.location, repeats: !!e.rrule, cancelled: e.status === "CANCELLED" };
@@ -109,7 +116,14 @@ async function sync() {
       }
     }
   }
-  for (let i = 0; i < inserts.length; i += 500) { const { error } = await admin.from("book_appointments").insert(inserts.slice(i, i + 500)); if (error) return { ok: false, error: error.message }; added += inserts.slice(i, i + 500).length; }
+  for (let i = 0; i < inserts.length; i += 500) {
+    const batch = inserts.slice(i, i + 500);
+    const { error } = await admin.from("book_appointments").insert(batch);
+    if (!error) { added += batch.length; continue; }
+    if (error.code !== "23505") return { ok: false, error: error.message };
+    // a duplicate slipped in: save one at a time so it can't block the rest
+    for (const row of batch) { const { error: e1 } = await admin.from("book_appointments").insert(row); if (!e1) added++; else if (e1.code !== "23505") return { ok: false, error: e1.message }; }
+  }
   // upcoming events that disappeared from Google = cancelled there
   for (const a of (existing || []) as any[]) {
     if (!seen.has(a.external_id) && a.status === "booked" && new Date(a.starts_at).getTime() > now) {
