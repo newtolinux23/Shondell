@@ -80,7 +80,7 @@ async function sync() {
   const { data: books } = await admin.from("book_books").select("id").order("created_at").limit(1);
   const bookId = books?.[0]?.id; if (!bookId) return { ok: false, error: "No book" };
 
-  const since = Date.now() - 400 * 864e5, until = Date.now() + 400 * 864e5;
+  const since = Date.UTC(2010, 0, 1), until = Date.now() + 400 * 864e5; // her whole history, so client cards and old months are complete
   const keep = events.filter((e) => !e.allDay && e.start.getTime() >= since && e.start.getTime() <= until);
   // read every imported appointment, 1000 at a time (the database never returns more than 1000 rows per request)
   const existing: any[] = [];

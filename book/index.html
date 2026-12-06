@@ -916,18 +916,39 @@ textarea.in{min-height:84px;resize:vertical;line-height:1.45}
   /* ---------- appointments + client emails ---------- */
   const appts = new Map(), apptSubs = [];
   const emitA = () => { const list = [...appts.values()]; apptSubs.forEach(f => { try { f(list); } catch (e) { console.error(e); } }); };
-  async function loadAppts() {
-    const since = new Date(Date.now() - 180 * 864e5).toISOString();
-    const out = new Map(); let from = 0;
+  // the last ~13 months load at start; older months load when the calendar goes there
+  const RECENT_DAYS = 400; let apptsFrom = null, loadingOlder = null;
+  async function fetchAppts(fromIso, toIso) {
+    const out = []; let from = 0;
     for (;;) {
-      const { data, error } = await sb.from('book_appointments').select('*').eq('book_id', BOOK).gte('starts_at', since).order('starts_at').range(from, from + 999);
+      let q = sb.from('book_appointments').select('*').eq('book_id', BOOK).gte('starts_at', fromIso);
+      if (toIso) q = q.lt('starts_at', toIso);
+      const { data, error } = await q.order('starts_at').range(from, from + 999);
       if (error) throw error;
-      data.forEach(r => out.set(r.id, r)); if (data.length < 1000) break; from += 1000;
+      out.push(...data); if (data.length < 1000) break; from += 1000;
     }
-    appts.clear(); out.forEach((v, k) => appts.set(k, v)); emitA();
+    return out;
+  }
+  async function loadAppts() {
+    const since = new Date(Date.now() - RECENT_DAYS * 864e5).toISOString();
+    const rows = await fetchAppts(since);
+    for (const [k, v] of appts) if (v.starts_at >= since) appts.delete(k); // keep older months already opened
+    rows.forEach(r => appts.set(r.id, r));
+    if (!apptsFrom || since < apptsFrom) apptsFrom = since;
+    emitA();
+  }
+  function ensureFrom(day) {
+    const want = new Date(day + 'T00:00:00').toISOString();
+    if (!apptsFrom || want >= apptsFrom) return Promise.resolve(false);
+    if (loadingOlder) return loadingOlder;
+    const from = new Date(new Date(want).getTime() - 62 * 864e5).toISOString(), to = apptsFrom;
+    loadingOlder = fetchAppts(from, to).then(rows => { rows.forEach(r => appts.set(r.id, r)); apptsFrom = from; loadingOlder = null; emitA(); return true; })
+      .catch(e => { loadingOlder = null; throw e; });
+    return loadingOlder;
   }
   let mailReady = null;
   window.__appts = {
+    ensureFrom, olderLoading: () => !!loadingOlder,
     on(fn) { apptSubs.push(fn); if (loaded) setTimeout(() => fn([...appts.values()]), 0); },
     async save(r) {
       const { data, error } = await sb.from('book_appointments').upsert({ ...r, book_id: BOOK }).select().single();
@@ -1986,6 +2007,10 @@ function calWire(sel, today, step) {
 const emailNote = () => S.mailReady === false ? '<div class="ai-note" style="margin-top:18px"><b>Automatic emails aren’t connected yet.</b> Until they are, saving an appointment gives you an Email and a Text button with the message already written. 24-hour reminders start as soon as email is connected.</div>' : '';
 function renderCal() {
   S.calView = S.calView || 'month';
+  { // older months: fetch them from the book when she flips back there
+    const d = parseDay(S.calDay); const start = S.calView === 'month' ? isoDay(new Date(d.getFullYear(), d.getMonth(), 1)) : weekStart(S.calDay);
+    if (window.__appts.ensureFrom) window.__appts.ensureFrom(start).catch(() => toast('Couldn’t load that month. Check the internet.'));
+  }
   if (S.calView === 'week') return renderCalWeek();
   if (S.calView === 'month') return renderCalMonth();
   const sel = S.calDay, ws = weekStart(sel), today = isoDay();
